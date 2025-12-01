@@ -1,0 +1,29 @@
+model:
+  person_detection:
+    model_path: "yolov8s.pt"
+    confidence_threshold: 0.5
+    iou_threshold: 0.45
+    
+  pose_estimation:
+    min_detection_confidence: 0.7
+    min_tracking_confidence: 0.5
+    
+  age_classification:
+    child_height_ratio_threshold: 0.75
+    head_ratio_threshold: 0.15
+    
+video:
+  processing:
+    target_fps: 10
+    frame_width: 640
+    frame_height: 480
+    
+analysis:
+  risk:
+    violation_penalty: 60
+    warning_threshold: 30
+    
+privacy:
+  anonymize_faces: true
+  store_frames: false
+  aggregation_window: 300
