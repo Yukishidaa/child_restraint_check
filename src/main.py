@@ -1,113 +1,88 @@
+import os
 import cv2
+import torch
 import logging
 from detection.person_detector import PersonDetector
-from detection.age_classifier import AgeClassifier
 from detection.pose_estimator import PoseEstimator
+from detection.duu_cnn import DUUResNetWithPose
 from utils.config_loader import load_config
+from utils.keypoints_utils import keypoints_to_tensor
+from torchvision import transforms
 
-# Настройка логирования
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-)
+logging.basicConfig(level=logging.INFO)
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 def main():
     logger = logging.getLogger(__name__)
-    logger.info("Запуск системы мониторинга ДУУ...")
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+    CONFIG_PATH = os.path.join(BASE_DIR, "config", "default.yaml")
+    config = load_config(CONFIG_PATH)
 
-    try:
-        # 1. Загружаем конфиг
-        config = load_config("config/default.yaml")
-        logger.info("Конфиг загружен")
+    person_detector = PersonDetector(config)
+    pose_estimator = PoseEstimator()
+    model = DUUResNetWithPose().to(device)
+    model.eval()  # inference mode
 
-        # 2. Инициализируем модули
-        logger.info("Инициализация модулей...")
-        person_detector = PersonDetector(config)
-        pose_estimator = PoseEstimator()
-        age_classifier = AgeClassifier(config)
+    transform = transforms.Compose(
+        [
+            transforms.ToTensor(),
+            transforms.Resize((224, 224)),
+            transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+        ]
+    )
 
-        logger.info("Все модули инициализированы")
+    cap = cv2.VideoCapture(0)
+    if not cap.isOpened():
+        logger.error("Не удалось открыть камеру")
+        return
 
-        # 3. Захват видео
-        cap = cv2.VideoCapture(0)  # Веб-камера
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
 
-        if not cap.isOpened():
-            logger.error("❌ Не удалось открыть камеру")
-            return
+        people = person_detector.detect(frame)
 
-        logger.info("Камера открыта, начинаем обработку...")
+        for person in people:
+            # Pose
+            keypoints = pose_estimator.estimate_pose(frame, person["bbox"])
+            person["keypoints"] = keypoints
 
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                logger.error("❌ Не удалось получить кадр")
-                break
+            # Crop
+            x1, y1, x2, y2 = map(int, person["bbox"])
+            crop = frame[y1:y2, x1:x2]
+            if crop.size == 0:
+                continue
+            img_tensor = transform(crop).unsqueeze(0).to(device)
 
-            # Детекция людей
-            people = person_detector.detect(frame)
-
-            # Классификация возраста (упрощенная)
-            adults, children = age_classifier.classify(frame, people, pose_estimator)
-
-            # Визуализация
-            for adult in adults:
-                x1, y1, x2, y2 = map(int, adult["bbox"])
-                cv2.rectangle(
-                    frame, (x1, y1), (x2, y2), (0, 255, 0), 2
-                )  # Зеленый - взрослый
-                cv2.putText(
-                    frame,
-                    "Adult",
-                    (x1, y1 - 10),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7,
-                    (0, 255, 0),
-                    2,
-                )
-
-            for child in children:
-                x1, y1, x2, y2 = map(int, child["bbox"])
-                cv2.rectangle(
-                    frame, (x1, y1), (x2, y2), (0, 0, 255), 2
-                )  # Красный - ребенок
-                cv2.putText(
-                    frame,
-                    "Child",
-                    (x1, y1 - 10),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7,
-                    (0, 0, 255),
-                    2,
-                )
-
-            # Статистика
-            cv2.putText(
-                frame,
-                f"Adults: {len(adults)}, Children: {len(children)}",
-                (10, 30),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                1,
-                (255, 255, 255),
-                2,
+            # Keypoints tensor
+            keypoints_tensor = (
+                keypoints_to_tensor(keypoints or {}, person["bbox"])
+                .unsqueeze(0)
+                .to(device)
             )
 
-            cv2.imshow("DUU Monitoring - Age Classification", frame)
+            # CNN prediction
+            with torch.no_grad():
+                output = model(img_tensor, keypoints_tensor)
+                person["duu_class"] = output.argmax(dim=1).item()
 
-            # Выход по нажатию 'q'
-            if cv2.waitKey(1) & 0xFF == ord("q"):
-                logger.info("Пользователь остановил программу")
-                break
+            # Draw
+            color = [(0, 255, 0), (0, 0, 255), (0, 255, 255)][person["duu_class"]]
+            label = ["No DUU", "DUU", "Incorrect"][person["duu_class"]]
+            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+            cv2.putText(
+                frame, label, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2
+            )
 
-        cap.release()
-        cv2.destroyAllWindows()
+        cv2.imshow("DUU Monitoring CNN", frame)
+        if cv2.waitKey(1) & 0xFF == ord("q"):
+            break
 
-    except Exception as e:
-        logger.error(f"❌ Критическая ошибка: {e}")
-        import traceback
-
-        logger.error(traceback.format_exc())
-
-    logger.info("Завершение работы")
+    cap.release()
+    cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":

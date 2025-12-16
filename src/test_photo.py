@@ -1,78 +1,56 @@
+import os
 import cv2
-import logging
+import torch
 from detection.person_detector import PersonDetector
-from detection.age_classifier import AgeClassifier
+from detection.pose_estimator import PoseEstimator
+from detection.duu_cnn import DUUResNetWithPose
 from utils.config_loader import load_config
+from utils.keypoints_utils import keypoints_to_tensor
+from torchvision import transforms
 
-# Настройка логирования
-logging.basicConfig(level=logging.INFO)
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+transform = transforms.Compose(
+    [
+        transforms.ToTensor(),
+        transforms.Resize((224, 224)),
+        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+    ]
+)
 
 
-def test_on_photo(image_path, output_path="result.jpg"):
-    """Тестирует систему на одном изображении"""
-    print(f"🖼️ Тестирование на изображении: {image_path}")
+def test_on_photo(image_path):
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+    config = load_config(os.path.join(BASE_DIR, "config", "default.yaml"))
 
-    # Загружаем конфиг
-    config = load_config("config/default.yaml")
-
-    # Загружаем изображение
-    image = cv2.imread(image_path)
-    if image is None:
-        print(f"❌ Не удалось загрузить изображение: {image_path}")
-        return
-
-    print(f"✅ Изображение загружено: {image.shape}")
-
-    # Инициализируем модули
     person_detector = PersonDetector(config)
-    age_classifier = AgeClassifier(config)
+    pose_estimator = PoseEstimator()
+    model = DUUResNetWithPose().to(device)
+    model.eval()
 
-    # Детекция людей
-    print("🔍 Детекция людей...")
-    people = person_detector.detect(image)
-    print(f"✅ Найдено людей: {len(people)}")
+    frame = cv2.imread(image_path)
+    people = person_detector.detect(frame)
 
-    # Классификация возраста
-    print("👶 Классификация возраста...")
-    adults, children = age_classifier.classify(
-        image, people, None
-    )  # pose_estimator пока None
+    for person in people:
+        keypoints = pose_estimator.estimate_pose(frame, person["bbox"])
+        person["keypoints"] = keypoints
 
-    print(f"📊 Результаты:")
-    print(f"   Взрослые: {len(adults)}")
-    print(f"   Дети: {len(children)}")
-
-    # Визуализация результатов
-    for adult in adults:
-        x1, y1, x2, y2 = map(int, adult["bbox"])
-        cv2.rectangle(image, (x1, y1), (x2, y2), (0, 255, 0), 3)  # Зеленый - взрослый
-        cv2.putText(
-            image, "ADULT", (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2
+        x1, y1, x2, y2 = map(int, person["bbox"])
+        crop = frame[y1:y2, x1:x2]
+        img_tensor = transform(crop).unsqueeze(0).to(device)
+        keypoints_tensor = (
+            keypoints_to_tensor(keypoints or {}, person["bbox"]).unsqueeze(0).to(device)
         )
 
-    for child in children:
-        x1, y1, x2, y2 = map(int, child["bbox"])
-        cv2.rectangle(image, (x1, y1), (x2, y2), (0, 0, 255), 3)  # Красный - ребенок
-        cv2.putText(
-            image, "CHILD", (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2
-        )
+        with torch.no_grad():
+            output = model(img_tensor, keypoints_tensor)
+            person["duu_class"] = output.argmax(dim=1).item()
 
-    # Добавляем статистику
-    stats_text = f"Adults: {len(adults)}, Children: {len(children)}"
-    cv2.putText(
-        image, stats_text, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2
-    )
+        color = [(0, 255, 0), (0, 0, 255), (0, 255, 255)][person["duu_class"]]
+        label = ["No DUU", "DUU", "Incorrect"][person["duu_class"]]
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 3)
+        cv2.putText(frame, label, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 1, color, 2)
 
-    # Сохраняем результат
-    cv2.imwrite(output_path, image)
-    print(f"💾 Результат сохранен: {output_path}")
-
-    # Показываем результат
-    cv2.imshow("Result", image)
+    cv2.imshow("DUU Photo Test", frame)
     cv2.waitKey(0)
     cv2.destroyAllWindows()
-
-
-if __name__ == "__main__":
-    test_image = "image.png"  # Замените на ваш файл
-    test_on_photo(test_image)
